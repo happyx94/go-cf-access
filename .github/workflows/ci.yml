@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        go: ["1.22", "stable"]
+        include:
+          - os: windows-latest
+            go: stable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: gofmt
+        if: matrix.go == 'stable' && runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - name: Test
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 ./...
+      - name: Test (no race detector)
+        if: runner.os != 'Linux'
+        run: go test -count=1 ./...
