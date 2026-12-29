@@ -1,14 +1,13 @@
 // Copyright 2026 happyx94
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !windows
-
 package cfaccess
 
 import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,37 +22,74 @@ func liveJWT(t *testing.T) string {
 	return makeJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix(), "email": "a@example.com"})
 }
 
-// fakeCloudflared writes a shell script that behaves like the parts of
-// cloudflared this package calls. `access login` saves a token and prints it
+// fakeCloudflared returns a fake cloudflared that behaves like the parts of
+// the real one this package calls: `access login` saves a token and prints it
 // the way cloudflared does; `access token` prints it, or fails like
-// cloudflared when there is none.
+// cloudflared when there is none. The fake is this test binary itself (see
+// TestMain), so it runs the same way on Windows as on Unix. The env vars it
+// sets keep these tests from using t.Parallel.
 func fakeCloudflared(t *testing.T, jwt string) (path, dir string) {
 	t.Helper()
-	dir = t.TempDir()
-	path = filepath.Join(dir, "cloudflared")
-	script := `#!/bin/sh
-dir=$(dirname "$0")
-echo "$@" >> "$dir/calls"
-case "$1 $2" in
-"access token")
-  case "$3" in -app=https://*) ;; *) echo "bad app flag: $3" >&2; exit 2;; esac
-  if [ -f "$dir/token" ]; then cat "$dir/token"; exit 0; fi
-  echo "Unable to find token for provided application. Please run login command to generate token." >&2
-  exit 1;;
-"access login")
-  echo "A browser window should have opened at the following URL:" >&2
-  echo "https://team.cloudflareaccess.com/cdn-cgi/access/cli?redirect_url=x" >&2
-  printf '%s' "` + jwt + `" > "$dir/token"
-  printf 'Successfully fetched your token:\n\n%s\n\n' "` + jwt + `"
-  exit 0;;
-esac
-echo "unknown command" >&2
-exit 2
-`
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	return path, dir
+	dir = t.TempDir()
+	t.Setenv(fakeDirEnv, dir)
+	t.Setenv(fakeJWTEnv, jwt)
+	// Under -cover the child would warn on stderr about GOCOVERDIR, and Token
+	// reports the last stderr line.
+	t.Setenv("GOCOVERDIR", t.TempDir())
+	return exe, dir
+}
+
+const (
+	fakeDirEnv = "CFACCESS_FAKE_CLOUDFLARED_DIR"
+	fakeJWTEnv = "CFACCESS_FAKE_CLOUDFLARED_JWT"
+)
+
+func TestMain(m *testing.M) {
+	// Only the fake's own child processes have this set (t.Setenv in the
+	// parent), so a run with it never runs the tests again.
+	if dir := os.Getenv(fakeDirEnv); dir != "" {
+		os.Exit(runFakeCloudflared(dir, os.Getenv(fakeJWTEnv), os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+func runFakeCloudflared(dir, jwt string, args []string) int {
+	f, err := os.OpenFile(filepath.Join(dir, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 3
+	}
+	fmt.Fprintln(f, strings.Join(args, " "))
+	f.Close()
+	tokenFile := filepath.Join(dir, "token")
+	switch {
+	case len(args) == 3 && args[0] == "access" && args[1] == "token":
+		if !strings.HasPrefix(args[2], "-app=https://") {
+			fmt.Fprintln(os.Stderr, "bad app flag: "+args[2])
+			return 2
+		}
+		if b, err := os.ReadFile(tokenFile); err == nil {
+			os.Stdout.Write(b)
+			return 0
+		}
+		fmt.Fprintln(os.Stderr, "Unable to find token for provided application. Please run login command to generate token.")
+		return 1
+	case len(args) == 3 && args[0] == "access" && args[1] == "login":
+		fmt.Fprintln(os.Stderr, "A browser window should have opened at the following URL:")
+		fmt.Fprintln(os.Stderr, "https://team.cloudflareaccess.com/cdn-cgi/access/cli?redirect_url=x")
+		if err := os.WriteFile(tokenFile, []byte(jwt), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 3
+		}
+		fmt.Printf("Successfully fetched your token:\n\n%s\n\n", jwt)
+		return 0
+	}
+	fmt.Fprintln(os.Stderr, "unknown command")
+	return 2
 }
 
 func TestCloudflaredToken(t *testing.T) {
@@ -64,7 +100,9 @@ func TestCloudflaredToken(t *testing.T) {
 	if !errors.Is(err, ErrNoCloudflaredToken) || !strings.Contains(err.Error(), "Unable to find token") {
 		t.Fatalf("got %v", err)
 	}
-	os.WriteFile(filepath.Join(dir, "token"), []byte(jwt+"\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte(jwt+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tok, err := cf.Token(context.Background(), "https://notes.example.com")
 	if err != nil || tok.JWT() != jwt {
 		t.Fatalf("got %v, %v", tok, err)
@@ -119,7 +157,9 @@ func TestCloudflaredLoginFunc(t *testing.T) {
 	}
 	// A second sign-in reuses the saved token without opening a browser.
 	store.Clear()
-	os.Remove(filepath.Join(dir, "calls"))
+	if err := os.Remove(filepath.Join(dir, "calls")); err != nil {
+		t.Fatal(err)
+	}
 	if err := login(context.Background(), ch); err != nil {
 		t.Fatal(err)
 	}
