@@ -1,0 +1,102 @@
+# go-cf-access
+
+Go HTTP client support for apps behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/).
+
+Point a normal Go client at an app behind Access and you get a 302 to a login page, then an HTML page where you expected JSON. This package wraps an `http.Client` so that:
+
+- service tokens go only to the hosts you list, over HTTPS
+- a sign-in token (cookie or `cf-access-token` header) is reused and dropped when it expires
+- an Access challenge comes back as an error you can check, instead of a login page
+- a sign-in can run once (for example through `cloudflared`) and the request is retried
+
+No dependencies outside the standard library. It is the Go counterpart of [okhttp-cf-access](https://github.com/happyx94/okhttp-cf-access). Not affiliated with Cloudflare.
+
+## Install
+
+```
+go get github.com/happyx94/go-cf-access
+```
+
+Needs Go 1.22 or newer.
+
+## Service token
+
+```go
+import cfaccess "github.com/happyx94/go-cf-access"
+
+tok, ok := cfaccess.ServiceTokenFromEnv() // CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET
+if !ok {
+	log.Fatal("no service token")
+}
+acc, err := cfaccess.New(cfaccess.Config{
+	Hosts:        []string{"notes.example.com", "*.lab.example.com"},
+	ServiceToken: &tok,
+})
+if err != nil {
+	log.Fatal(err)
+}
+client := acc.Client(nil) // or acc.Client(yourClient), or acc.Transport(yourTransport)
+
+resp, err := client.Get("https://notes.example.com/api/notes")
+if errors.Is(err, cfaccess.ErrDenied) {
+	// Access refused the token. Check that the app has a Service Auth policy for it.
+}
+```
+
+Different hosts can get different tokens with `ServiceTokens`, or you can look them up per request with `ServiceTokenFunc`.
+
+## User sign-in with cloudflared
+
+If `cloudflared` is installed, it can handle the browser sign-in and keep the token between runs:
+
+```go
+acc, err := cfaccess.New(cfaccess.Config{
+	Hosts: []string{"grafana.example.com"},
+	Login: cfaccess.Cloudflared{Output: os.Stderr}.LoginFunc(),
+})
+```
+
+The first request that hits a login redirect (or an Access 401) runs `cloudflared access token`, or `cloudflared access login` if there is no saved token, then retries once. Concurrent requests to the same host share one sign-in. The sign-in runs under the request's context, so give the client a Timeout long enough for a person to finish in the browser. Requests with a body are retried only when the body can be replayed (`GetBody` is set, which `http.NewRequest` does for `bytes.Buffer`, `bytes.Reader` and `strings.Reader` bodies).
+
+Any other `LoginFunc` works too: return the token and it gets stored.
+
+Don't send a service token and run a sign-in for the same host. A service token that Access turns down is reported as `service token rejected`, and no sign-in runs.
+
+## Errors
+
+A challenge comes back as `*cfaccess.Error`, wrapped in `*url.Error` by `http.Client`:
+
+```go
+var ae *cfaccess.Error
+if errors.As(err, &ae) {
+	fmt.Println(ae.Challenge.Reason) // login required, token expired, service token rejected, denied
+	fmt.Println(ae.Challenge)        // query values masked; ae.Challenge.URL opens the sign-in in a browser
+}
+```
+
+`errors.Is(err, cfaccess.ErrLoginRequired)` matches the cases a sign-in can fix, and `ErrDenied` matches the rest.
+
+A 401 or 403 is treated as an Access challenge only when it came from Cloudflare's edge and looks like Access wrote it. Your own server's 403 passes through with its body intact. You can swap in your own `Detector`.
+
+## Other clients
+
+For a WebSocket dialer, a media player or anything that only takes headers:
+
+```go
+h, err := acc.Header(u, true)
+```
+
+Once you hand these headers out, keeping them away from other hosts is up to that client.
+
+## Safety notes
+
+- Don't list a wildcard on a domain other people can host on, like `*.pages.dev` or `*.github.io`. Every site there would get your credentials.
+- If you set `req.Host` to a different name than the URL's host, that request gets no credentials.
+- Credentials are added inside the transport on each hop. When `http.Client` follows a redirect to a different host, nothing this package added goes along.
+- Plain `http://` gets nothing unless you set `AllowInsecureHTTP`.
+- `ServiceToken`, `Token`, `MemoryStore`, `Access` and `Challenge` all print with secrets masked. `RedactHeader` and `RedactURL` are there for your own logging.
+- Token claims are read without checking the signature. They are only used to know when to stop sending a token. Servers should verify the `Cf-Access-Jwt-Assertion` header properly instead.
+
+## License
+
+Apache-2.0
