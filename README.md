@@ -66,7 +66,13 @@ if err != nil {
 result, _, _, err := v1.NewAPI(promClient).Query(ctx, "up", time.Now())
 ```
 
-For a client that only takes plain headers, such as a WebSocket dialer, use `acc.Header(u, true)`. There is a remote_write style example in `example_test.go`.
+For a WebSocket dialer, a media player or anything else that only takes plain headers:
+
+```go
+h, err := acc.Header(u, true)
+```
+
+Once you hand these headers out, keeping them away from other hosts is up to that client. There is a remote_write style example in `example_test.go`.
 
 ## User sign-in with cloudflared
 
@@ -101,16 +107,6 @@ if errors.As(err, &ae) {
 
 A 401 or 403 is treated as an Access challenge only when it came from Cloudflare's edge and looks like Access wrote it. Your own server's 403 passes through with its body intact. You can swap in your own `Detector`.
 
-## Other clients
-
-For a WebSocket dialer, a media player or anything that only takes headers:
-
-```go
-h, err := acc.Header(u, true)
-```
-
-Once you hand these headers out, keeping them away from other hosts is up to that client.
-
 ## Safety notes
 
 - Don't list a wildcard on a domain other people can host on, like `*.pages.dev` or `*.github.io`. Every site there would get your credentials.
@@ -119,6 +115,11 @@ Once you hand these headers out, keeping them away from other hosts is up to tha
 - Plain `http://` gets nothing unless you set `AllowInsecureHTTP`.
 - `ServiceToken`, `Token`, `MemoryStore`, `Access` and `Challenge` all print with secrets masked. `RedactHeader` and `RedactURL` are there for your own logging.
 - Token claims are read without checking the signature. They are only used to know when to stop sending a token. Servers should verify the `Cf-Access-Jwt-Assertion` header properly instead.
+
+## Other languages
+
+- TypeScript and JavaScript (`fetch` on Node, Bun, Deno and Workers): [cf-access-fetch](https://github.com/happyx94/cf-access-fetch) on npm
+- Kotlin, JVM and Android (OkHttp): [okhttp-cf-access](https://github.com/happyx94/okhttp-cf-access)
 
 ## License
 
