@@ -4,11 +4,14 @@
 package cfaccess_test
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"time"
 
 	cfaccess "github.com/happyx94/go-cf-access"
 )
@@ -71,4 +74,41 @@ func ExampleAccess_Header() {
 		log.Fatal(err)
 	}
 	fmt.Println(cfaccess.RedactHeader(h))
+}
+
+// Many SDKs take an *http.Client or an http.RoundTripper. Wrap the one you
+// already have, so its timeouts, proxy and TLS settings stay as they are.
+func ExampleAccess_Transport() {
+	tok, _ := cfaccess.ServiceTokenFromEnv()
+	acc, err := cfaccess.New(cfaccess.Config{
+		Hosts:        []string{"metrics.example.com"},
+		ServiceToken: &tok,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.MaxIdleConnsPerHost = 4
+	base.ResponseHeaderTimeout = 30 * time.Second
+	client := &http.Client{Transport: acc.Transport(base), Timeout: time.Minute}
+	// Hand client (or acc.Transport(base)) to the SDK here.
+
+	// A remote_write style push. Use a replayable body (bytes.Reader) so the
+	// request can be retried if you add a Login.
+	payload := []byte("snappy-compressed protobuf goes here")
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		"https://metrics.example.com/api/v1/write", bytes.NewReader(payload))
+	if err != nil {
+		log.Fatal(err)
+	}
+	req.Header.Set("Content-Encoding", "snappy")
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("X-Prometheus-Remote-Write-Version", "0.1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer resp.Body.Close()
+	fmt.Println(resp.Status)
 }

@@ -45,6 +45,29 @@ if errors.Is(err, cfaccess.ErrDenied) {
 
 Different hosts can get different tokens with `ServiceTokens`, or you can look them up per request with `ServiceTokenFunc`.
 
+## Other clients
+
+Anything that takes an `*http.Client` or an `http.RoundTripper` works. Wrap the transport you already use so its timeouts, proxy and TLS settings stay as they are. For example the Prometheus query client from `github.com/prometheus/client_golang/api`:
+
+```go
+import (
+	"github.com/prometheus/client_golang/api"
+	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
+)
+
+promClient, err := api.NewClient(api.Config{
+	Address:      "https://prometheus.example.com",
+	RoundTripper: acc.Transport(api.DefaultRoundTripper),
+})
+if err != nil {
+	log.Fatal(err)
+}
+// Recent client_golang releases return four values here.
+result, _, _, err := v1.NewAPI(promClient).Query(ctx, "up", time.Now())
+```
+
+For a client that only takes plain headers, such as a WebSocket dialer, use `acc.Header(u, true)`. There is a remote_write style example in `example_test.go`.
+
 ## User sign-in with cloudflared
 
 If `cloudflared` is installed, it can handle the browser sign-in and keep the token between runs:
