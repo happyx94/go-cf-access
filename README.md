@@ -103,6 +103,16 @@ Any other `LoginFunc` works too: return the token and it gets stored.
 
 Don't send a service token and run a sign-in for the same host. A service token that Access turns down is reported as `service token rejected`, and no sign-in runs.
 
+## Storing tokens
+
+Sign-in tokens live in a `MemoryStore` by default, so they are gone when the process exits. To keep them between runs, set `Store` to anything with `Get`, `Put` and `Remove` for a host. It must be safe for concurrent use and cheap to call, since every request reads it. Hosts arrive in lower case. `ExampleTokenStore` in `example_store_test.go` keeps them in a JSON file only you can read. A stored token is as good as a sign-in until it expires, so keep it private.
+
+`cloudflared` already saves its own tokens, so with `Cloudflared{}.LoginFunc()` the default store is usually enough.
+
+A `CF_Authorization` cookie that Access sets in a response is saved to the store too, unless you set `IgnoreSetCookie`. An empty or expired one removes the stored token. `Placement: cfaccess.PlaceCookie` sends the stored token as that cookie instead of the `cf-access-token` header. Keep the header (the default) if the client also has a cookie jar, since a `CF_Authorization` cookie from the jar takes the place of the stored one.
+
+`acc.SignOut(host)` removes the host's token from the store. It doesn't touch a cookie jar or the tokens `cloudflared` saved, so with `Cloudflared{}.LoginFunc()` the next request can sign in again without a browser.
+
 ## Errors
 
 A challenge comes back as `*cfaccess.Error`, wrapped in `*url.Error` by `http.Client`:

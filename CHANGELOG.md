@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- README: new "Storing tokens" section (custom `Store`, `IgnoreSetCookie`, `PlaceCookie`, `SignOut`).
+- `ExampleTokenStore` shows a file-backed store.
+- CI runs govulncheck.
+
 ## v0.2.0 (2026-12-29)
 
 - `ServiceToken.HeaderName` sends the token in one header instead of two (for example
