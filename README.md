@@ -45,6 +45,18 @@ if errors.Is(err, cfaccess.ErrDenied) {
 
 Different hosts can get different tokens with `ServiceTokens`, or you can look them up per request with `ServiceTokenFunc`.
 
+### One header instead of two
+
+An Access application can be set to read the service token from a single header (`read_service_tokens_from_header`, set through the API or the `cf` CLI, for example to `Authorization`). Set `HeaderName` on the token to the same name:
+
+```go
+tok := cfaccess.ServiceToken{ClientID: id, ClientSecret: secret, HeaderName: "Authorization"}
+```
+
+Requests then carry `Authorization: {"cf-access-client-id":"...","cf-access-client-secret":"..."}` instead of the two `CF-Access-Client-*` headers. If a request already has that header, it is left alone and no service token is sent. `tok.HeaderValue()` returns the value on its own, for a tool that asks for one header name and value. `RedactHeader` masks that value under any header name. Names Cloudflare or the HTTP stack own (`Proxy-*`, `Sec-*`, `Cf-*`, `Cookie`, `Host` and a few others) are refused.
+
+If you set that value on a request yourself, `http.Client` copies it to redirect targets on the same domain and its subdomains. Let the transport add it instead: it adds it on each hop to a listed host only.
+
 ## Other clients
 
 Anything that takes an `*http.Client` or an `http.RoundTripper` works. Wrap the transport you already use so its timeouts, proxy and TLS settings stay as they are. For example the Prometheus query client from `github.com/prometheus/client_golang/api`:

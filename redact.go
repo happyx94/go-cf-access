@@ -37,11 +37,12 @@ func IsSensitiveHeader(name string) bool {
 }
 
 // RedactHeader returns a copy of h with sensitive values replaced by Mask,
-// for logging.
+// for logging. A value that carries a service token in single-header form is
+// masked under any header name.
 func RedactHeader(h http.Header) http.Header {
 	out := make(http.Header, len(h))
 	for k, vs := range h {
-		if IsSensitiveHeader(k) {
+		if IsSensitiveHeader(k) || carriesServiceToken(vs) {
 			masked := make([]string, len(vs))
 			for i := range masked {
 				masked[i] = Mask
@@ -82,4 +83,13 @@ func RedactURL(u *url.URL) string {
 		cp.RawQuery = strings.Join(parts, "&")
 	}
 	return cp.String()
+}
+
+func carriesServiceToken(vs []string) bool {
+	for _, v := range vs {
+		if strings.Contains(strings.ToLower(v), "cf-access-client-secret") {
+			return true
+		}
+	}
+	return false
 }

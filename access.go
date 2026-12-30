@@ -262,7 +262,11 @@ func (a *Access) Header(u *url.URL, includeServiceToken bool) (http.Header, erro
 	if err != nil {
 		return nil, err
 	}
-	for _, k := range []string{HeaderClientID, HeaderClientSecret, HeaderToken, "Cookie"} {
+	keys := []string{HeaderClientID, HeaderClientSecret, HeaderToken, "Cookie"}
+	if p.serviceHeader != "" {
+		keys = append(keys, p.serviceHeader)
+	}
+	for _, k := range keys {
 		if !includeServiceToken && (k == HeaderClientID || k == HeaderClientSecret) {
 			continue
 		}
@@ -285,6 +289,7 @@ type prepared struct {
 	req            *http.Request
 	host           string
 	sentService    bool
+	serviceHeader  string // the single header the service token went in, if any
 	sentToken      *Token
 	droppedExpired bool
 }
@@ -304,9 +309,18 @@ func (a *Access) prepare(req *http.Request, force bool) (*prepared, error) {
 			if err := tok.Validate(); err != nil {
 				return nil, err
 			}
-			r.Header.Set(HeaderClientID, tok.ClientID)
-			r.Header.Set(HeaderClientSecret, tok.ClientSecret)
-			p.sentService = true
+			if tok.HeaderName == "" {
+				r.Header.Set(HeaderClientID, tok.ClientID)
+				r.Header.Set(HeaderClientSecret, tok.ClientSecret)
+				p.sentService = true
+			} else if vs := r.Header.Values(tok.HeaderName); len(vs) == 0 {
+				r.Header.Set(tok.HeaderName, tok.HeaderValue())
+				p.sentService = true
+				p.serviceHeader = tok.HeaderName
+			} else if carriesServiceToken(vs) {
+				// The caller sent their own single-header service token.
+				p.sentService = true
+			}
 		}
 	}
 	if t := a.store.Get(p.host); t != nil {
