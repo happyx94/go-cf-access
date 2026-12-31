@@ -15,3 +15,7 @@ gofmt -l .
 go vet ./...
 go test -race -count=1 ./...
 ```
+
+## Security
+
+Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
