@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Cloudflared gets application tokens from the cloudflared command, which
@@ -111,6 +112,16 @@ func (c Cloudflared) Login(ctx context.Context, appURL string) error {
 // and starts a browser sign-in. So a token Access refuses for the
 // application is not handed back again, even in a new process, at the cost of
 // one check with Access per sign-in.
+//
+// cloudflared keeps handing out its saved token until the second after its
+// exp, and only then gets a new one (from its saved Access session, or with
+// a browser sign-in). If the token it returns expires within five seconds,
+// LoginFunc waits until cloudflared counts it as expired and runs the login
+// again, so the retry doesn't carry a token that runs out on the way. The
+// wait is bounded by the request's context.
+//
+// These checks use the real clock, not Config.Now, because they have to
+// agree with cloudflared's.
 func (c Cloudflared) LoginFunc() LoginFunc {
 	return func(ctx context.Context, ch *Challenge) (*Token, error) {
 		if ch.URL == nil {
@@ -124,9 +135,34 @@ func (c Cloudflared) LoginFunc() LoginFunc {
 		if err := c.Login(ctx, app); err != nil {
 			return nil, err
 		}
+		t, err := c.Token(ctx, app)
+		if err != nil {
+			return nil, err
+		}
+		exp := t.ExpiresAt()
+		if exp.IsZero() || time.Until(exp) > cloudflaredRenewWithin {
+			return t, nil
+		}
+		// cloudflared drops a saved token once the current Unix second is
+		// past exp.
+		timer := time.NewTimer(time.Until(exp.Truncate(time.Second).Add(time.Second)))
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		// Returned as is: a second short-lived token is not waited out again.
+		if err := c.Login(ctx, app); err != nil {
+			return nil, err
+		}
 		return c.Token(ctx, app)
 	}
 }
+
+// cloudflaredRenewWithin is how close to its exp a token from cloudflared
+// can be before LoginFunc waits for it to expire and gets a new one instead.
+const cloudflaredRenewWithin = 5 * time.Second
 
 func checkAppURL(appURL string) error {
 	u, err := url.Parse(appURL)

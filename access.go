@@ -42,7 +42,8 @@ const (
 // Return an error to give up.
 //
 // Calls for the same host take turns, and a call is skipped when an earlier
-// one already stored a fresh token, so a burst of requests that all hit the
+// one already stored a token with more than two seconds left (ExpirySkew
+// doesn't apply here, see Config.ExpirySkew), so a burst of requests that all hit the
 // challenge leads to one successful sign-in. If a sign-in fails, the next
 // waiting request tries again.
 //
@@ -96,7 +97,14 @@ type Config struct {
 	// cookies that Access sets in responses.
 	IgnoreSetCookie bool
 	// ExpirySkew treats tokens as expired this long before exp. Zero means
-	// DefaultExpirySkew. Must not be negative.
+	// DefaultExpirySkew. Must not be negative. Inside that window the
+	// token is not sent on plain requests but stays in the store until two
+	// seconds before exp (or ExpirySkew, if smaller). Until then a request
+	// that gets the challenge skips the sign-in and retries with the stored
+	// token, because a LoginFunc may have nothing newer: cloudflared hands
+	// out its saved token until it expires. If Access revokes the token in
+	// that window, requests already under way fail once, the token is
+	// removed, and the next request signs in.
 	ExpirySkew time.Duration
 	// Now replaces time.Now, for tests.
 	Now func() time.Time
@@ -115,6 +123,7 @@ type Access struct {
 	insecure      bool
 	captureCookie bool
 	skew          time.Duration
+	retrySkew     time.Duration // min(skew, maxRetrySkew)
 	now           func() time.Time
 	locks         sync.Map // host -> chan struct{} (size 1)
 }
@@ -179,6 +188,7 @@ func New(cfg Config) (*Access, error) {
 	if a.now == nil {
 		a.now = time.Now
 	}
+	a.retrySkew = min(a.skew, maxRetrySkew)
 	switch {
 	case cfg.ServiceTokenFunc != nil:
 		a.serviceTokens = cfg.ServiceTokenFunc
@@ -242,8 +252,8 @@ func (a *Access) Client(c *http.Client) *http.Client {
 
 // Header returns the headers a request to u would get, for clients this
 // package can't wrap: a WebSocket dialer, a media player, a download tool.
-// It is empty when u isn't covered by Applies. An expired stored token is
-// dropped and left out. Pass includeServiceToken false to leave the service
+// It is empty when u isn't covered by Applies. A stored token inside
+// ExpirySkew is left out, and one within two seconds of exp is also dropped. Pass includeServiceToken false to leave the service
 // token out.
 //
 // Once handed out, these headers are yours to protect. A client that copies
@@ -258,7 +268,7 @@ func (a *Access) Header(u *url.URL, includeServiceToken bool) (http.Header, erro
 		// Placeholders stop prepare from looking a service token up.
 		req.Header.Set(HeaderClientID, "-")
 	}
-	p, err := a.prepare(req, false)
+	p, err := a.prepare(req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -296,9 +306,11 @@ type prepared struct {
 
 // prepare returns a copy of req with credentials added. req must be covered
 // by Applies.
-// With force, a CF_Authorization cookie already on the request is replaced by
-// the stored token (used on the retry after a sign-in).
-func (a *Access) prepare(req *http.Request, force bool) (*prepared, error) {
+// retryTok is set on the retry after a sign-in: it is the token runLogin
+// returned, sent instead of the stored one (another request may have removed
+// that meanwhile), and it replaces a CF_Authorization cookie already on the
+// request.
+func (a *Access) prepare(req *http.Request, retryTok *Token) (*prepared, error) {
 	r := req.Clone(req.Context())
 	if r.Header == nil {
 		r.Header = http.Header{}
@@ -323,16 +335,31 @@ func (a *Access) prepare(req *http.Request, force bool) (*prepared, error) {
 			}
 		}
 	}
-	if t := a.store.Get(p.host); t != nil {
-		if t.Expired(a.now(), a.skew) {
+	t := retryTok
+	if t == nil {
+		t = a.store.Get(p.host)
+	}
+	if t != nil {
+		switch {
+		case t.Expired(a.now(), a.retrySkew):
 			a.removeIfSame(p.host, t)
 			p.droppedExpired = true
-		} else if a.attachToken(r, t, force) {
-			p.sentToken = t
+		case retryTok == nil && t.Expired(a.now(), a.skew):
+			// Inside ExpirySkew: not sent, but kept for runLogin and the
+			// retry (see Config.ExpirySkew).
+			p.droppedExpired = true
+		default:
+			if a.attachToken(r, t, retryTok != nil) {
+				p.sentToken = t
+			}
 		}
 	}
 	return p, nil
 }
+
+// maxRetrySkew caps the skew that decides when a stored token leaves the
+// store, when runLogin stops reusing it, and whether the retry sends it.
+const maxRetrySkew = 2 * time.Second
 
 func (a *Access) attachToken(r *http.Request, t *Token, force bool) bool {
 	switch a.placement {
@@ -430,28 +457,32 @@ func (a *Access) examine(p *prepared, resp *http.Response) error {
 	return &Error{Challenge: out}
 }
 
-// runLogin calls the LoginFunc unless another call already stored a fresh
-// token for the host while this one waited.
-func (a *Access) runLogin(ctx context.Context, c *Challenge) error {
+// runLogin calls the LoginFunc unless another call already stored a token
+// for the host while this one waited. It returns the token for the retry: the
+// one found or stored, or the store's token if the LoginFunc saved its own.
+func (a *Access) runLogin(ctx context.Context, c *Challenge) (*Token, error) {
 	v, _ := a.locks.LoadOrStore(c.Host, make(chan struct{}, 1))
 	lock := v.(chan struct{})
 	select {
 	case lock <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	defer func() { <-lock }()
-	if t := a.store.Get(c.Host); t != nil && !t.Expired(a.now(), a.skew) {
-		return nil
+	// retrySkew, not skew: a token inside ExpirySkew is still the one a
+	// sign-in would hand back (see Config.ExpirySkew).
+	if t := a.store.Get(c.Host); t != nil && !t.Expired(a.now(), a.retrySkew) {
+		return t, nil
 	}
 	t, err := a.login(ctx, c)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if t != nil {
 		a.store.Put(c.Host, t)
+		return t, nil
 	}
-	return nil
+	return a.store.Get(c.Host), nil
 }
 
 type transport struct {
@@ -463,7 +494,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL == nil || !t.a.Applies(req.URL) || hostOverridden(req) {
 		return t.base.RoundTrip(req)
 	}
-	resp, err := t.once(req, false)
+	resp, err := t.once(req, nil)
 	var aerr *Error
 	if err == nil || t.a.login == nil || !errors.As(err, &aerr) || !aerr.Challenge.LoginFixable() {
 		return resp, err
@@ -472,7 +503,8 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !replayable {
 		return nil, err
 	}
-	if lerr := t.a.runLogin(req.Context(), aerr.Challenge); lerr != nil {
+	tok, lerr := t.a.runLogin(req.Context(), aerr.Challenge)
+	if lerr != nil {
 		aerr.LoginErr = lerr
 		return nil, aerr
 	}
@@ -484,7 +516,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		retry.Body = body
 	}
-	return t.once(retry, true)
+	return t.once(retry, tok)
 }
 
 // hostOverridden reports a req.Host that names a different host than the
@@ -500,8 +532,8 @@ func hostOverridden(req *http.Request) bool {
 	return normalizeHost(strings.Trim(h, "[]")) != normalizeHost(req.URL.Hostname())
 }
 
-func (t *transport) once(req *http.Request, force bool) (*http.Response, error) {
-	p, err := t.a.prepare(req, force)
+func (t *transport) once(req *http.Request, retryTok *Token) (*http.Response, error) {
+	p, err := t.a.prepare(req, retryTok)
 	if err != nil {
 		if req.Body != nil {
 			req.Body.Close()

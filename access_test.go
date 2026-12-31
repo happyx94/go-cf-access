@@ -446,8 +446,10 @@ func TestExpiredTokenDroppedAndReported(t *testing.T) {
 	if !errors.As(err, &ae) || ae.Challenge.Reason != TokenExpired || !errors.Is(err, ErrLoginRequired) {
 		t.Fatalf("got %v", err)
 	}
-	if store.Get("notes.example.com") != nil {
-		t.Fatal("expired token kept")
+	// Kept for a sign-in that would hand back the same token (see
+	// Config.ExpirySkew), but not sent.
+	if store.Get("notes.example.com") == nil {
+		t.Fatal("token inside the skew dropped from the store")
 	}
 	if e.requests("notes.example.com")[0].Get(HeaderToken) != "" {
 		t.Fatal("expired token sent")
@@ -531,6 +533,124 @@ func TestLoginFuncRetriesOnceAndReplaysBody(t *testing.T) {
 	resp.Body.Close()
 	if string(b) != "saved:hello" || logins.Load() != 1 {
 		t.Fatalf("got %q after %d logins", b, logins.Load())
+	}
+}
+
+func TestLoginRetryUsesTokenInsideSkew(t *testing.T) {
+	e := newFakeEdge(t)
+	// The edge still takes this token, but it is inside the 30s skew. A
+	// LoginFunc like cloudflared's has nothing newer to give until it expires.
+	jwt := makeJWT(t, map[string]any{"exp": testNow.Add(10 * time.Second).Unix()})
+	e.handle("notes.example.com", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderToken) != jwt {
+			loginRedirect(w, r)
+			return
+		}
+		io.WriteString(w, "ok")
+	})
+	store := NewMemoryStore()
+	var logins atomic.Int32
+	_, c := e.client(t, Config{Hosts: []string{"notes.example.com"}, Store: store,
+		Login: func(ctx context.Context, ch *Challenge) (*Token, error) {
+			logins.Add(1)
+			return ParseToken(jwt)
+		}})
+	for i := 1; i <= 2; i++ {
+		body, err := get(t, c, "https://notes.example.com/")
+		if err != nil || body != "ok" {
+			t.Fatalf("request %d: got %q, %v", i, body, err)
+		}
+	}
+	// The second request isn't sent with the token, but its retry reuses
+	// the stored one without another sign-in.
+	if n := logins.Load(); n != 1 {
+		t.Fatalf("%d sign-ins, want 1", n)
+	}
+}
+
+func TestLoginInsideSkewConcurrent(t *testing.T) {
+	e := newFakeEdge(t)
+	jwt := makeJWT(t, map[string]any{"exp": testNow.Add(10 * time.Second).Unix()})
+	e.handle("notes.example.com", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderToken) != jwt {
+			loginRedirect(w, r)
+			return
+		}
+		io.WriteString(w, "ok")
+	})
+	var logins atomic.Int32
+	_, c := e.client(t, Config{Hosts: []string{"notes.example.com"},
+		Login: func(ctx context.Context, ch *Challenge) (*Token, error) {
+			logins.Add(1)
+			return ParseToken(jwt)
+		}})
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body, err := get(t, c, "https://notes.example.com/")
+			if err == nil && body != "ok" {
+				err = fmt.Errorf("body %q", body)
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := logins.Load(); n != 1 {
+		t.Fatalf("%d sign-ins, want 1", n)
+	}
+}
+
+// lossyStore forgets every token at once, like a store another request (or
+// process) cleared right after a sign-in saved to it.
+type lossyStore struct{}
+
+func (lossyStore) Get(string) *Token  { return nil }
+func (lossyStore) Put(string, *Token) {}
+func (lossyStore) Remove(string)      {}
+
+func TestRetryUsesTokenFromSignInNotStore(t *testing.T) {
+	e := newFakeEdge(t)
+	jwt := makeJWT(t, map[string]any{"exp": testNow.Add(10 * time.Second).Unix()})
+	e.handle("notes.example.com", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(HeaderToken) != jwt {
+			loginRedirect(w, r)
+			return
+		}
+		io.WriteString(w, "ok")
+	})
+	_, c := e.client(t, Config{Hosts: []string{"notes.example.com"}, Store: lossyStore{},
+		Login: func(ctx context.Context, ch *Challenge) (*Token, error) {
+			return ParseToken(jwt)
+		}})
+	if body, err := get(t, c, "https://notes.example.com/"); err != nil || body != "ok" {
+		t.Fatalf("got %q, %v", body, err)
+	}
+}
+
+func TestLoginRetrySkipsReallyExpiredToken(t *testing.T) {
+	e := newFakeEdge(t)
+	e.handle("notes.example.com", loginRedirect)
+	jwt := makeJWT(t, map[string]any{"exp": testNow.Add(-time.Second).Unix()})
+	_, c := e.client(t, Config{Hosts: []string{"notes.example.com"},
+		Login: func(ctx context.Context, ch *Challenge) (*Token, error) {
+			return ParseToken(jwt)
+		}})
+	if _, err := get(t, c, "https://notes.example.com/"); !errors.Is(err, ErrLoginRequired) {
+		t.Fatalf("got %v", err)
+	}
+	for i, h := range e.requests("notes.example.com") {
+		if h.Get(HeaderToken) != "" {
+			t.Fatalf("request %d carried an expired token", i)
+		}
 	}
 }
 
@@ -628,7 +748,7 @@ func TestLoginWaitHonorsContext(t *testing.T) {
 	v.(chan struct{}) <- struct{}{} // someone else is signing in
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := a.runLogin(ctx, ch); !errors.Is(err, context.Canceled) {
+	if _, err := a.runLogin(ctx, ch); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
 }

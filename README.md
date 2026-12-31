@@ -97,7 +97,7 @@ acc, err := cfaccess.New(cfaccess.Config{
 })
 ```
 
-The first request that hits a login redirect (or an Access 401) runs `cloudflared access login`, then `cloudflared access token`, and retries once. cloudflared checks its saved token with Access first: if Access still accepts it, no browser opens; if Access refused it (revoked, or the session was cut short), cloudflared starts a browser sign-in. Concurrent requests to the same host share one sign-in. The sign-in runs under the request's context, so give the client a Timeout long enough for a person to finish in the browser. Requests with a body are retried only when the body can be replayed (`GetBody` is set, which `http.NewRequest` does for `bytes.Buffer`, `bytes.Reader` and `strings.Reader` bodies).
+The first request that hits a login redirect (or an Access 401) runs `cloudflared access login`, then `cloudflared access token`, and retries once. cloudflared checks its saved token with Access first: if Access still accepts it, no browser opens; if Access refused it (revoked, or the session was cut short), cloudflared starts a browser sign-in. If cloudflared's token has five seconds or less left, the sign-in waits for it to expire and runs `cloudflared access login` again for a new one. Concurrent requests to the same host share one sign-in. The sign-in runs under the request's context, so give the client a Timeout long enough for a person to finish in the browser. Requests with a body are retried only when the body can be replayed (`GetBody` is set, which `http.NewRequest` does for `bytes.Buffer`, `bytes.Reader` and `strings.Reader` bodies).
 
 Any other `LoginFunc` works too: return the token and it gets stored.
 
