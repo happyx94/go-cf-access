@@ -16,8 +16,7 @@ import (
 	"time"
 )
 
-// liveJWT expires an hour from the real clock, since LoginFunc checks
-// expiry with time.Now.
+// liveJWT expires an hour from the real clock.
 func liveJWT(t *testing.T) string {
 	return makeJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix(), "email": "a@example.com"})
 }
@@ -46,6 +45,8 @@ func fakeCloudflared(t *testing.T, jwt string) (path, dir string) {
 const (
 	fakeDirEnv = "CFACCESS_FAKE_CLOUDFLARED_DIR"
 	fakeJWTEnv = "CFACCESS_FAKE_CLOUDFLARED_JWT"
+	// fakeValidEnv is the one saved token the fake's "Access" still accepts.
+	fakeValidEnv = "CFACCESS_FAKE_CLOUDFLARED_VALID"
 )
 
 func TestMain(m *testing.M) {
@@ -79,6 +80,15 @@ func runFakeCloudflared(dir, jwt string, args []string) int {
 		fmt.Fprintln(os.Stderr, "Unable to find token for provided application. Please run login command to generate token.")
 		return 1
 	case len(args) == 3 && args[0] == "access" && args[1] == "login":
+		// Like cloudflared: a saved token Access accepts means no browser;
+		// otherwise it is dropped and a browser sign-in saves a new one.
+		if b, err := os.ReadFile(tokenFile); err == nil && os.Getenv(fakeValidEnv) != "" && strings.TrimSpace(string(b)) == os.Getenv(fakeValidEnv) {
+			fmt.Printf("Successfully fetched your token:\n\n%s\n\n", strings.TrimSpace(string(b)))
+			return 0
+		}
+		f, _ := os.OpenFile(filepath.Join(dir, "calls"), os.O_APPEND|os.O_WRONLY, 0o600)
+		fmt.Fprintln(f, "browser")
+		f.Close()
 		fmt.Fprintln(os.Stderr, "A browser window should have opened at the following URL:")
 		fmt.Fprintln(os.Stderr, "https://team.cloudflareaccess.com/cdn-cgi/access/cli?redirect_url=x")
 		if err := os.WriteFile(tokenFile, []byte(jwt), 0o600); err != nil {
@@ -133,6 +143,7 @@ func TestCloudflaredLoginKeepsTokenOffOutput(t *testing.T) {
 func TestCloudflaredLoginFunc(t *testing.T) {
 	jwt := liveJWT(t)
 	path, dir := fakeCloudflared(t, jwt)
+	t.Setenv(fakeValidEnv, jwt)
 	cf := Cloudflared{Path: path}
 	store := NewMemoryStore()
 	u, _ := url.Parse("https://notes.example.com:8443/api?x=1")
@@ -151,11 +162,12 @@ func TestCloudflaredLoginFunc(t *testing.T) {
 		t.Fatal("token not stored")
 	}
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
-	want := "access token -app=https://notes.example.com:8443\naccess login https://notes.example.com:8443\naccess token -app=https://notes.example.com:8443\n"
+	want := "access login https://notes.example.com:8443\nbrowser\naccess token -app=https://notes.example.com:8443\n"
 	if string(calls) != want {
 		t.Fatalf("calls:\n%s\nwant:\n%s", calls, want)
 	}
-	// A second sign-in reuses the saved token without opening a browser.
+	// A second sign-in reuses the saved token Access still accepts, without
+	// opening a browser.
 	store.Clear()
 	if err := os.Remove(filepath.Join(dir, "calls")); err != nil {
 		t.Fatal(err)
@@ -163,9 +175,46 @@ func TestCloudflaredLoginFunc(t *testing.T) {
 	if err := login(context.Background(), ch); err != nil {
 		t.Fatal(err)
 	}
+	if got := store.Get("notes.example.com"); got == nil || got.JWT() != jwt {
+		t.Fatal("token not stored")
+	}
 	calls, _ = os.ReadFile(filepath.Join(dir, "calls"))
-	if string(calls) != "access token -app=https://notes.example.com:8443\n" {
-		t.Fatalf("calls: %s", calls)
+	if want := "access login https://notes.example.com:8443\naccess token -app=https://notes.example.com:8443\n"; string(calls) != want {
+		t.Fatalf("calls:\n%s\nwant:\n%s", calls, want)
+	}
+}
+
+func TestCloudflaredLoginFuncRefusedSavedToken(t *testing.T) {
+	refused := makeJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix(), "n": 1})
+	fresh := makeJWT(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix(), "n": 2})
+	// cloudflared has an unexpired saved token that Access no longer accepts.
+	path, dir := fakeCloudflared(t, fresh)
+	t.Setenv(fakeValidEnv, fresh)
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte(refused+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ch := &Challenge{Host: "a.example.com", URL: &url.URL{Scheme: "https", Host: "a.example.com", Path: "/api"}, Reason: LoginRequired}
+	// Each LoginFunc stands for a new process, with nothing remembered.
+	for i := 0; i < 2; i++ {
+		tok, err := Cloudflared{Path: path}.LoginFunc()(context.Background(), ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tok.JWT() != fresh {
+			t.Fatalf("run %d: got the refused saved token", i+1)
+		}
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	want := strings.Join([]string{
+		"access login https://a.example.com",
+		"browser",
+		"access token -app=https://a.example.com",
+		"access login https://a.example.com",
+		"access token -app=https://a.example.com",
+		"",
+	}, "\n")
+	if string(calls) != want {
+		t.Fatalf("calls:\n%s\nwant:\n%s", calls, want)
 	}
 }
 

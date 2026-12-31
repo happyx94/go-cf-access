@@ -97,7 +97,7 @@ acc, err := cfaccess.New(cfaccess.Config{
 })
 ```
 
-The first request that hits a login redirect (or an Access 401) runs `cloudflared access token`, or `cloudflared access login` if there is no saved token, then retries once. Concurrent requests to the same host share one sign-in. The sign-in runs under the request's context, so give the client a Timeout long enough for a person to finish in the browser. Requests with a body are retried only when the body can be replayed (`GetBody` is set, which `http.NewRequest` does for `bytes.Buffer`, `bytes.Reader` and `strings.Reader` bodies).
+The first request that hits a login redirect (or an Access 401) runs `cloudflared access login`, then `cloudflared access token`, and retries once. cloudflared checks its saved token with Access first: if Access still accepts it, no browser opens; if Access refused it (revoked, or the session was cut short), cloudflared starts a browser sign-in. Concurrent requests to the same host share one sign-in. The sign-in runs under the request's context, so give the client a Timeout long enough for a person to finish in the browser. Requests with a body are retried only when the body can be replayed (`GetBody` is set, which `http.NewRequest` does for `bytes.Buffer`, `bytes.Reader` and `strings.Reader` bodies).
 
 Any other `LoginFunc` works too: return the token and it gets stored.
 
@@ -111,7 +111,7 @@ Sign-in tokens live in a `MemoryStore` by default, so they are gone when the pro
 
 A `CF_Authorization` cookie that Access sets in a response is saved to the store too, unless you set `IgnoreSetCookie`. An empty or expired one removes the stored token. `Placement: cfaccess.PlaceCookie` sends the stored token as that cookie instead of the `cf-access-token` header. Keep the header (the default) if the client also has a cookie jar, since a `CF_Authorization` cookie from the jar takes the place of the stored one.
 
-`acc.SignOut(host)` removes the host's token from the store. It doesn't touch a cookie jar or the tokens `cloudflared` saved, so with `Cloudflared{}.LoginFunc()` the next request can sign in again without a browser.
+`acc.SignOut(host)` removes the host's token from the store. It doesn't touch a cookie jar or the tokens `cloudflared` saved, so with `Cloudflared{}.LoginFunc()` the next request can sign in again without a browser, as long as Access still accepts cloudflared's token.
 
 ## Errors
 

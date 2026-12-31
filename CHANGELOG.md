@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.2.1 (2026-12-30)
 
+- `Cloudflared.LoginFunc` no longer gets stuck on a token Access has refused. It used to return the
+  token `cloudflared access token` had saved whenever it wasn't expired, so after a revoked or
+  cut-short session every sign-in, in every run, handed back the same refused token until its own
+  expiry. It now always runs `cloudflared access login` first, which checks the saved token with
+  Access, returns at once if it still works, and opens the browser only if it doesn't. That costs
+  one check with Access per sign-in. Without a browser, a refused token now waits in
+  `cloudflared access login` (until cloudflared gives up or the request's context ends) instead of
+  failing at once.
 - README: new "Storing tokens" section (custom `Store`, `IgnoreSetCookie`, `PlaceCookie`, `SignOut`).
 - `ExampleTokenStore` shows a file-backed store.
 - CI runs govulncheck.

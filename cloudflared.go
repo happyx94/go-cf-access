@@ -14,19 +14,16 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"time"
 )
-
-var nowFunc = time.Now
 
 // Cloudflared gets application tokens from the cloudflared command, which
 // keeps its own sign-in per application. It runs
 //
-//	cloudflared access token -app=<url>
 //	cloudflared access login <url>
+//	cloudflared access token -app=<url>
 //
 // so the user signs in once in a browser and later runs reuse the token
-// cloudflared saved.
+// cloudflared saved, as long as Access still accepts it.
 type Cloudflared struct {
 	// Path to the cloudflared binary. Defaults to "cloudflared" on PATH.
 	Path string
@@ -74,8 +71,9 @@ func (c Cloudflared) Token(ctx context.Context, appURL string) (*Token, error) {
 	return t, nil
 }
 
-// Login runs `cloudflared access login`, which opens a browser and waits for
-// the sign-in to finish.
+// Login runs `cloudflared access login`. If Access no longer accepts the
+// token cloudflared saved (or there is none), it opens a browser and waits
+// for the sign-in to finish.
 func (c Cloudflared) Login(ctx context.Context, appURL string) error {
 	if err := checkAppURL(appURL); err != nil {
 		return err
@@ -104,9 +102,15 @@ func (c Cloudflared) Login(ctx context.Context, appURL string) error {
 	return nil
 }
 
-// LoginFunc returns a LoginFunc for Config.Login. It reuses a token
-// cloudflared already has, or runs `cloudflared access login` and then reads
-// the new token.
+// LoginFunc returns a LoginFunc for Config.Login. It runs
+// `cloudflared access login`, then reads the token cloudflared saved.
+//
+// cloudflared's login checks a saved token with Access first: if Access
+// still accepts it, login returns without opening a browser; if Access
+// refuses it (revoked, or the session was cut short), cloudflared drops it
+// and starts a browser sign-in. So a token Access refuses for the
+// application is not handed back again, even in a new process, at the cost of
+// one check with Access per sign-in.
 func (c Cloudflared) LoginFunc() LoginFunc {
 	return func(ctx context.Context, ch *Challenge) (*Token, error) {
 		if ch.URL == nil {
@@ -117,13 +121,6 @@ func (c Cloudflared) LoginFunc() LoginFunc {
 			scheme = "http"
 		}
 		app := (&url.URL{Scheme: scheme, Host: ch.URL.Host}).String()
-		t, err := c.Token(ctx, app)
-		if err == nil && !t.Expired(nowFunc(), DefaultExpirySkew) {
-			return t, nil
-		}
-		if err != nil && !errors.Is(err, ErrNoCloudflaredToken) {
-			return nil, err
-		}
 		if err := c.Login(ctx, app); err != nil {
 			return nil, err
 		}
